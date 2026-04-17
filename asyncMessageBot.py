@@ -12,31 +12,6 @@ from functools import partial
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, HttpUrl
 
-# Prometheus metrics (optional - comment if not using)
-try:
-    from prometheus_client import Counter, Gauge, Histogram
-    MESSAGES_PROCESSED = Counter('bot_messages_processed', 'Messages processed')
-    MESSAGES_DROPPED = Counter('bot_messages_dropped', 'Messages dropped due to full queue')
-    QUEUE_SIZE = Gauge('bot_queue_size', 'Current queue size')
-    POLL_LATENCY = Histogram('bot_poll_latency_seconds', 'Polling latency')
-    PROCESSING_TIME = Histogram('bot_processing_seconds', 'Message processing time')
-    ERROR_COUNT = Counter('bot_errors_total', 'Total errors')
-    METRICS_AVAILABLE = True
-except ImportError:
-    METRICS_AVAILABLE = False
-    # Dummy metrics
-    class DummyMetric:
-        def inc(self, *args, **kwargs): pass
-        def observe(self, *args, **kwargs): pass
-        def set(self, *args, **kwargs): pass
-    
-    MESSAGES_PROCESSED = DummyMetric()
-    MESSAGES_DROPPED = DummyMetric()
-    QUEUE_SIZE = DummyMetric()
-    POLL_LATENCY = DummyMetric()
-    PROCESSING_TIME = DummyMetric()
-    ERROR_COUNT = DummyMetric()
-
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 load_dotenv()
 
@@ -76,7 +51,7 @@ class AsyncMessageBot:
         self._last_crash_time: float = 0
         self.rocket = None
         
-        # ✅ LRU Deduplication (fixed)
+        # LRU Deduplication
         self._processed_ids = deque(maxlen=10000)
         self._processed_set: Set[str] = set()
         
@@ -86,7 +61,6 @@ class AsyncMessageBot:
         
         logger.info(f"Bot initialized for user: {self.config.username}")
     
-    # ✅ Async initialization (fixed)
     async def initialize(self):
         """Async initialization - call this before starting"""
         self.rocket = await asyncio.to_thread(
@@ -149,10 +123,10 @@ class AsyncMessageBot:
                 async with self._rate_limiter:
                     start = time.monotonic()
                     await self._poll_messages()
-                    POLL_LATENCY.observe(time.monotonic() - start)
+                    poll_latency = time.monotonic() - start
+                    logger.debug(f"Poll latency: {poll_latency:.2f}s")
             except Exception as e:
                 logger.error(f"Poll loop error: {e}")
-                ERROR_COUNT.inc()
             
             await asyncio.sleep(self.config.poll_interval)
     
@@ -204,15 +178,12 @@ class AsyncMessageBot:
                 # Queue with backpressure
                 try:
                     self.msgqueue.put_nowait(message_item)
-                    QUEUE_SIZE.set(self.msgqueue.qsize())
                     logger.debug(f"Queued from {message_item['username']}")
                 except asyncio.QueueFull:
-                    MESSAGES_DROPPED.inc()
                     logger.warning(f"Queue full, dropping message {msg_id}")
                     
         except Exception as e:
             logger.error(f"Poll failed: {e}")
-            ERROR_COUNT.inc()
     
     async def _process_loop(self):
         """Continuous processing loop."""
@@ -221,7 +192,6 @@ class AsyncMessageBot:
                 await self._process_queue()
             except Exception as e:
                 logger.error(f"Process loop error: {e}")
-                ERROR_COUNT.inc()
             await asyncio.sleep(0.01)
     
     async def _process_queue(self):
@@ -237,16 +207,15 @@ class AsyncMessageBot:
         
         if batch:
             for msg in batch:
-                with PROCESSING_TIME.time():
-                    try:
-                        await self._handle_message(msg)
-                        MESSAGES_PROCESSED.inc()
-                    except Exception as e:
-                        logger.error(f"Message handling failed: {e}")
-                        ERROR_COUNT.inc()
-                    finally:
-                        self.msgqueue.task_done()
-                        QUEUE_SIZE.set(self.msgqueue.qsize())
+                start_time = time.monotonic()
+                try:
+                    await self._handle_message(msg)
+                except Exception as e:
+                    logger.error(f"Message handling failed: {e}")
+                finally:
+                    processing_time = time.monotonic() - start_time
+                    logger.debug(f"Processing time: {processing_time:.2f}s")
+                    self.msgqueue.task_done()
     
     async def _handle_message(self, msg: dict):
         """Process individual message."""
